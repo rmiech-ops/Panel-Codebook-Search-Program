@@ -1,0 +1,1 @@
+{"model": "text-embedding-3-large", "yaml_sha256": "3be2262891540c4c7dd6d87c2e285567726de62c739f5d4d4642a8f21df26db1", "rows": 24365, "text_format_version": 1}
