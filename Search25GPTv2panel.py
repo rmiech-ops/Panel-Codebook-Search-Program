@@ -28,7 +28,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import yaml
 import numpy as np
-from openai import AzureOpenAI
+from openai import OpenAI
 from dotenv import load_dotenv
 
 if "system_ready" not in st.session_state:
@@ -1241,21 +1241,48 @@ with st.sidebar:
 # =====================================================
 # EMBEDDINGS + LLM HELPERS
 # =====================================================
-def _get_azure_client() -> AzureOpenAI:
+def _get_azure_client() -> OpenAI:
+    # Keep the helper name for compatibility with existing callers.
     endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT", "").strip()
-    api_version = os.environ.get("AZURE_OPENAI_API_VERSION", "").strip()
-    api_key = os.environ.get("AZURE_OPENAI_API_KEY", "").strip() or os.environ.get("OPENAI_API_KEY", "").strip() or os.environ.get("API_KEY", "").strip()
-    shortcode = os.environ.get("SHORTCODE", "").strip()
-    if not endpoint or not api_version or not api_key:
-        raise RuntimeError("Missing AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_API_VERSION / AZURE_OPENAI_API_KEY (or API_KEY).")
-    if not shortcode:
-        raise RuntimeError("Missing SHORTCODE (required by UM GPT gateway).")
-    return AzureOpenAI(
-        azure_endpoint=endpoint,
-        api_version=api_version,
-        api_key=api_key,
-        organization=shortcode,
-    )
+    api_key = (os.environ.get("OPENAI_API_KEY", "").strip()
+               or os.environ.get("AZURE_OPENAI_API_KEY", "").strip()
+               or os.environ.get("API_KEY", "").strip())
+    if not endpoint or not api_key:
+        raise RuntimeError("Missing gateway endpoint or API key.")
+    return OpenAI(base_url=endpoint, api_key=api_key, timeout=60.0)
+
+
+def _safe_ai_error(exc: Exception) -> str:
+    # Only expose diagnostic fields, never raw headers or request bodies.
+    parts = [type(exc).__name__]
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        parts.append(f"HTTP {status}")
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        body = body.get("error", body)
+        if isinstance(body, dict):
+            for field in ("code", "type", "message"):
+                value = body.get(field)
+                if isinstance(value, str):
+                    for name in ("OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "API_KEY", "SHORTCODE"):
+                        secret = os.environ.get(name, "").strip()
+                        if secret:
+                            value = value.replace(secret, "[redacted]")
+                    value = re.sub(r"(?i)bearer\s+[^\s,;]+", "Bearer [redacted]", value)
+                    value = re.sub(r"\b(?:sk-|key-)[A-Za-z0-9_-]+", "[redacted]", value)
+                    parts.append(field + ": " + value[:600])
+    return " | ".join(parts)
+
+
+def _chat_request(client, model, messages, limit):
+    # Newer GPT models may reject temperature and legacy max_tokens.
+    if model.lower().startswith(("gpt-5", "gpt-6")):
+        return client.chat.completions.create(model=model, messages=messages,
+                                              max_completion_tokens=max(2048, limit))
+    return client.chat.completions.create(model=model, messages=messages,
+                                          temperature=0.1, max_tokens=limit)
+
 
 @st.cache_data(show_spinner=False)
 def llm_expand_for_lexical_rerank(user_query: str, chat_deployment: str) -> Dict[str, List[str]]:
@@ -1265,7 +1292,7 @@ def llm_expand_for_lexical_rerank(user_query: str, chat_deployment: str) -> Dict
         return {"terms": [], "phrases": []}
     client = _get_azure_client()
     system = (
-        "You expand a search query for searching survey QTEXTALL. "
+        "You expand a search query for searching survey QUESTION_TEXT. "
         "Return ONLY valid JSON with keys: terms, phrases. "
         "terms: 6-12 single words (lowercase) including close variants, inflections, and likely survey wording. "
         "phrases: 6-12 short phrases (2-6 words) likely to appear verbatim or nearly verbatim in survey questions. "
@@ -1273,15 +1300,10 @@ def llm_expand_for_lexical_rerank(user_query: str, chat_deployment: str) -> Dict
         "Return only the most relevant expansions for the user's query."
     )
     user = "User query:\n" + q + "\n\nReturn ONLY JSON like:\n{\"terms\":[\"...\"],\"phrases\":[\"...\"]}"
-    resp = client.chat.completions.create(
-        model=dep,
-        messages=[
+    resp = _chat_request(client, dep, [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
-        ],
-        temperature=0.2,
-        max_tokens=250,
-    )
+        ], 250)
     txt = (resp.choices[0].message.content or "").strip()
     txt = re.sub(r"^```json\s*|\s*```$", "", txt.strip(), flags=re.I)
     try:
@@ -1350,15 +1372,10 @@ def llm_plan_search(user_query: str, chat_deployment: str) -> Dict[str, object]:
         "entity_aliases should include alternate names for the main substance or entity. "
         "Do not explain anything. Return only JSON."
     )
-    resp = client.chat.completions.create(
-        model=dep,
-        messages=[
+    resp = _chat_request(client, dep, [
             {"role": "system", "content": system},
             {"role": "user", "content": q},
-        ],
-        temperature=0.1,
-        max_tokens=500,
-    )
+        ], 500)
     txt = (resp.choices[0].message.content or "").strip()
     txt = re.sub(r"^```json\s*|\s*```$", "", txt.strip(), flags=re.I)
     try:
@@ -1400,6 +1417,7 @@ def llm_plan_search(user_query: str, chat_deployment: str) -> Dict[str, object]:
         plan["semantic_queries"] = [normalize_for_match(q)]
     return plan
 
+
 def _embedding_deployment() -> str:
     dep = os.environ.get("AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "").strip()
     if not dep:
@@ -1424,52 +1442,102 @@ def _build_doc_text(df_in: pd.DataFrame) -> List[str]:
         out.append(_truncate_for_embed(txt, 2500))
     return out
 
-def _embed_texts_azure(texts: List[str]) -> np.ndarray:
+def _embed_texts_azure(texts: List[str], deployment: Optional[str] = None) -> np.ndarray:
     client = _get_azure_client()
-    deployment = _embedding_deployment()
+    deployment = deployment or _embedding_deployment()
     batch_sz = int(os.environ.get("MTF_EMBED_BATCH", "128").strip() or "128")
     vecs: List[np.ndarray] = []
     for i in range(0, len(texts), batch_sz):
         chunk = texts[i:i + batch_sz]
         resp = client.embeddings.create(model=deployment, input=chunk)
-        for item in resp.data:
+        for item in sorted(resp.data, key=lambda item: item.index):
             vecs.append(np.asarray(item.embedding, dtype=np.float32))
     return np.vstack(vecs)
+
 
 def _l2_normalize_rows(X: np.ndarray) -> np.ndarray:
     denom = np.linalg.norm(X, axis=1, keepdims=True)
     denom[denom == 0.0] = 1.0
     return X / denom
 
-def _embed_cache_path(path_str: str) -> Path:
-    return Path(path_str).with_suffix(".embeddings.npz")
 
-def _embed_cache_meta_path(path_str: str) -> Path:
-    return Path(path_str).with_suffix(".embeddings.meta.txt")
+@st.cache_data(show_spinner=False)
+def _yaml_fingerprint(path_str: str, mtime: float) -> str:
+    return hashlib.sha256(Path(path_str).read_bytes()).hexdigest()
+
+
+def build_embedding_index(path_str: str, mtime: float) -> Dict[str, object]:
+    deployment = _embedding_deployment()
+    fingerprint = _yaml_fingerprint(path_str, mtime)
+    try:
+        result = _build_embedding_index_cached(path_str, mtime, deployment, fingerprint)
+        st.session_state["embedding_status"] = {
+            "model": deployment, "fingerprint": fingerprint,
+            "rows": result["Xn"].shape[0], "dimensions": result["Xn"].shape[1],
+            "disk_signature": result.get("disk_signature"),
+            "source": result.get("source", "unknown"),
+        }
+        return result
+    except Exception as e:
+        st.session_state["embedding_status"] = {
+            "model": deployment, "fingerprint": fingerprint,
+            "error": _safe_ai_error(e),
+        }
+        raise
+
 
 @st.cache_resource(show_spinner=True)
-def build_embedding_index(path_str: str, mtime: float) -> Dict[str, object]:
-    cache_npz = _embed_cache_path(path_str)
-    cache_meta = _embed_cache_meta_path(path_str)
-    try:
-        if cache_npz.exists() and cache_meta.exists():
-            meta = cache_meta.read_text(encoding="utf-8").strip()
-            if meta == str(mtime):
-                data = np.load(cache_npz)
-                Xn = data["Xn"].astype(np.float32)
-                return {"Xn": Xn}
-    except Exception:
-        pass
+def _build_embedding_index_cached(path_str: str, mtime: float,
+                                  deployment: str, fingerprint: str) -> Dict[str, object]:
+    # Model-specific files leave the original legacy cache untouched.
+    model_tag = re.sub(r"[^a-zA-Z0-9_.-]", "_", deployment)
+    cache_npz = Path(path_str).with_suffix(f".{model_tag}.embeddings.npz")
+    cache_meta = Path(path_str).with_suffix(f".{model_tag}.embeddings.meta.txt")
     _df = load_data(path_str, mtime)
-    texts = _build_doc_text(_df)
-    X = _embed_texts_azure(texts)
-    Xn = _l2_normalize_rows(X).astype(np.float32)
+    expected = {"model": deployment, "yaml_sha256": fingerprint,
+                "rows": len(_df), "text_format_version": 1}
+    expected_dim = {"text-embedding-3-small": 1536,
+                    "text-embedding-3-large": 3072}.get(deployment)
+
+    def disk_signature():
+        return tuple((p.stat().st_size, p.stat().st_mtime_ns)
+                     for p in (cache_npz, cache_meta))
+
+    def valid(Xn):
+        return (Xn.ndim == 2 and Xn.shape[0] == len(_df)
+                and Xn.shape[1] > 0
+                and (expected_dim is None or Xn.shape[1] == expected_dim)
+                and np.isfinite(Xn).all())
+
     try:
-        np.savez_compressed(cache_npz, Xn=Xn)
-        cache_meta.write_text(str(mtime), encoding="utf-8")
-    except Exception:
+        if json.loads(cache_meta.read_text(encoding="utf-8")) == expected:
+            with np.load(cache_npz, allow_pickle=False) as data:
+                Xn = data["Xn"].astype(np.float32, copy=False)
+            if valid(Xn):
+                return {"Xn": Xn, "source": "Loaded from disk",
+                        "disk_signature": disk_signature()}
+    except (OSError, ValueError, KeyError, EOFError):
         pass
-    return {"Xn": Xn}
+
+    texts = _build_doc_text(_df)
+    X = _embed_texts_azure(texts, deployment=deployment)
+    Xn = _l2_normalize_rows(X).astype(np.float32, copy=False)
+    if not valid(Xn):
+        raise RuntimeError("Generated embeddings have an unexpected shape or invalid values.")
+    signature = None
+    try:
+        # Replace completed files only; metadata is written last.
+        tmp_npz = cache_npz.with_suffix(".tmp.npz")
+        tmp_meta = cache_meta.with_suffix(".tmp.txt")
+        np.savez_compressed(tmp_npz, Xn=Xn)
+        tmp_meta.write_text(json.dumps(expected), encoding="utf-8")
+        tmp_npz.replace(cache_npz)
+        tmp_meta.replace(cache_meta)
+        signature = disk_signature()
+    except OSError:
+        st.warning("Embeddings generated, but the disk cache could not be saved.")
+    return {"Xn": Xn, "source": "Generated", "disk_signature": signature}
+
 
 def semantic_topk_indices(path_str: str, mtime: float, query: str, topk: int) -> np.ndarray:
     idx = build_embedding_index(path_str, mtime)
@@ -1690,7 +1758,7 @@ def _env_on(name: str, default: bool = True) -> bool:
 PREWARM = _env_on("MTF_PREWARM_EMBEDDINGS", True)
 if PREWARM and "startup_done" not in st.session_state:
     try:
-        with st.spinner("Preparing AI search index (first run may take ~30 seconds)..."):
+        with st.spinner("Preparing AI search index (first run may take several minutes)..."):
             _ = build_embedding_index(str(FILE_PATH), mtime)
 
         banner = st.session_state.get("startup_banner")
@@ -1705,12 +1773,100 @@ if PREWARM and "startup_done" not in st.session_state:
     except Exception as e:
         st.warning(
             "Semantic index prewarm failed; searches will still work but may be slower. "
-            f"({type(e).__name__}: {e})"
+            f"({_safe_ai_error(e)})"
         )
 
 if "startup_done" not in st.session_state:
     st.session_state.startup_done = True
     st.rerun()
+
+with st.sidebar:
+    with st.expander("AI system status", expanded=False):
+        chat_model = os.environ.get("AZURE_OPENAI_CHAT_DEPLOYMENT", "").strip()
+        model = os.environ.get("AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "").strip()
+        st.write("Chat model:", chat_model or "Not configured")
+        st.write("Embedding model:", model or "Not configured")
+        st.caption("API client: OpenAI (gateway /v1)")
+        if st.button("Test AI connection", key="test_ai_gateway"):
+            results = {}
+            with st.spinner("Testing chat and embeddings independently..."):
+                try:
+                    with _get_azure_client() as client:
+                        response = _chat_request(client, chat_model,
+                            [{"role": "user", "content": "Reply with OK."}], 32)
+                        if not response.choices or not response.choices[0].message.content:
+                            raise RuntimeError("Chat returned no text.")
+                    results["Chat"] = (True, "Chat response received")
+                except Exception as exc:
+                    results["Chat"] = (False, _safe_ai_error(exc))
+                try:
+                    with _get_azure_client() as client:
+                        response = client.embeddings.create(model=model, input=["Connection test"])
+                        dimensions = len(response.data[0].embedding)
+                        if not dimensions:
+                            raise RuntimeError("Empty embedding.")
+                    results["Embeddings"] = (True, f"Received {dimensions:,} dimensions")
+                except Exception as exc:
+                    results["Embeddings"] = (False, _safe_ai_error(exc))
+            st.session_state["gateway_test"] = (chat_model, model, results)
+        test = st.session_state.get("gateway_test")
+        if test and test[:2] == (chat_model, model):
+            for name, (ok, detail) in test[2].items():
+                (st.success if ok else st.error)(name + ": " + detail)
+
+        fingerprint = _yaml_fingerprint(str(FILE_PATH), mtime)
+        status = st.session_state.get("embedding_status", {})
+        if status.get("model") != model or status.get("fingerprint") != fingerprint:
+            status = {}
+        if status.get("error"):
+            st.error("Embedding initialization failed: " + status["error"])
+        elif not status:
+            st.info("Embedding index has not been verified in this session.")
+        else:
+            st.success("Embedding index ready in memory")
+            st.write("Embedded records:", f'{status["rows"]:,}')
+            st.write("Embedding dimensions:", f'{status["dimensions"]:,}')
+            st.write("Index source:", status["source"])
+        model_tag = re.sub(r"[^a-zA-Z0-9_.-]", "_", model)
+        npz_path = FILE_PATH.with_suffix(f".{model_tag}.embeddings.npz")
+        meta_path = FILE_PATH.with_suffix(f".{model_tag}.embeddings.meta.txt")
+        verified = False
+        try:
+            expected = {"model": model, "yaml_sha256": fingerprint,
+                        "rows": len(df), "text_format_version": 1}
+            metadata_matches = json.loads(meta_path.read_text(encoding="utf-8")) == expected
+            signature = tuple((p.stat().st_size, p.stat().st_mtime_ns)
+                              for p in (npz_path, meta_path))
+            verified = metadata_matches and signature == status.get("disk_signature")
+        except (OSError, ValueError):
+            pass
+        if verified:
+            st.success("Embedding disk cache verified")
+            st.write("Codebook fingerprint matches: Yes")
+            st.write("File size:", f"{signature[0][0] / (1024 ** 2):.1f} MB")
+            st.write("File modified (UTC):", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(signature[0][1] / 1e9)))
+            st.caption(npz_path.name)
+        else:
+            st.warning("No verified saved embedding cache for this model and codebook.")
+        if st.button("Check / initialize embedding index", key="check_embedding_index"):
+            try:
+                with st.spinner("Checking embedding index..."):
+                    build_embedding_index(str(FILE_PATH), mtime)
+            except Exception:
+                pass
+            st.rerun()
+        if verified and _env_on("MTF_ENABLE_EMBED_DOWNLOADS", False):
+            if st.checkbox("Prepare embedding files for download", key="prepare_embedding_downloads"):
+                try:
+                    st.download_button("Download embeddings (.npz)", data=npz_path.read_bytes(),
+                                       file_name=npz_path.name, mime="application/octet-stream",
+                                       key="download_embedding_npz")
+                    st.download_button("Download metadata (.txt)", data=meta_path.read_bytes(),
+                                       file_name=meta_path.name, mime="text/plain",
+                                       key="download_embedding_meta")
+                except OSError:
+                    st.error("Cache files could not be read. Check the index again.")
+
 
 @st.cache_data(show_spinner=False)
 def apply_filters_cached(
@@ -1726,6 +1882,7 @@ def apply_filters_cached(
     first_range,
     latest_range,
     ai_max_hits_target: int,
+    model_config: tuple,
 ) -> Tuple[pd.DataFrame, Dict[str, object]]:
     _df = load_data(path_str, mtime).copy()
     blob, qnorm, cnorm, scale_series, sig_series, subj_norm = build_cached_fields(path_str, mtime)
@@ -1832,7 +1989,7 @@ def apply_filters_cached(
             embed_query = " | ".join([x for x in embed_pieces if x])
 
         except Exception as e:
-            debug["notes"] = f"Planner unavailable ({type(e).__name__}: {e})"
+            debug["notes"] = f"Planner unavailable ({_safe_ai_error(e)})"
 
         try:
             topk = int(os.environ.get("MTF_EMBED_TOPK", "2000").strip() or "2000")
@@ -1849,7 +2006,7 @@ def apply_filters_cached(
         except Exception as e:
             debug["notes"] = (
                 (debug.get("notes", "") + " | " if debug.get("notes") else "")
-                + f"Embeddings prefilter unavailable; using lexical retrieval. ({type(e).__name__}: {e})"
+                + f"Embeddings prefilter unavailable; using lexical retrieval. ({_safe_ai_error(e)})"
             )
 
         plan2 = enhanced_parse(
@@ -1998,6 +2155,8 @@ filtered, ai_debug = apply_filters_cached(
     first_range,
     latest_range,
     int(AI_MAX_HITS_TARGET_DEFAULT),
+    (os.environ.get("AZURE_OPENAI_CHAT_DEPLOYMENT", ""),
+     os.environ.get("AZURE_OPENAI_EMBEDDING_DEPLOYMENT", "")),
 )
 
 # Re-cast all columns to object after cache deserialization.
@@ -2235,16 +2394,3 @@ if accessible_view:
 else:
     st.caption("Tip: click any column heading to sort (click again to reverse; third click resets).")
     render_wrapped_html_table(page_df, height_px=800)
-
-def _env_bool(name: str, default: bool = True) -> bool:
-    val = os.environ.get(name, "").strip().lower()
-    if val == "":
-        return default
-    return val in ("1", "true", "t", "yes", "y", "on")
-
-EMBEDDINGS_ENABLED = _env_bool("MTF_USE_EMBEDDINGS", True)
-
-if EMBEDDINGS_ENABLED:
-    st.caption("Semantic index: ready")
-else:
-    st.caption("Semantic index: disabled (MTF_USE_EMBEDDINGS=0)")
